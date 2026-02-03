@@ -50,8 +50,13 @@ def win_chances(score: Score) -> float:
         return 1 if mate > 0 else -1
 
     cp = score.score()
+    if cp == None:
+        return 0 
+    
     MULTIPLIER = -0.00368208 # https://github.com/lichess-org/lila/pull/11148
-    return 2 / (1 + math.exp(MULTIPLIER * cp)) - 1 if cp is not None else 0
+    x = MULTIPLIER * cp
+    x = max(min(x, 100), -100)
+    return 2 / (1 + math.exp(x)) - 1 if cp is not None else 0
 
 def time_control_tier(line: str) -> Optional[int]:
     if not line.startswith("[TimeControl "):

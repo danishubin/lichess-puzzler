@@ -16,21 +16,23 @@ from chess.pgn import Game, ChildNode
 from typing import List, Optional, Union, Set
 from util import get_next_move_pair, material_count, material_diff, is_up_in_material, maximum_castling_rights, win_chances, count_mates
 from server import Server
+from annotator import annotate_game
 
 version = 50
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(format='%(asctime)s %(levelname)-4s %(message)s', datefmt='%m/%d %H:%M')
 
-pair_limit = chess.engine.Limit(depth = 50, time = 30, nodes = 25_000_000)
+pair_limit = chess.engine.Limit(depth = 15, time = 15, nodes = 25_000_000)
 mate_defense_limit = chess.engine.Limit(depth = 15, time = 10, nodes = 8_000_000)
 
 mate_soon = Mate(15)
 
 class Generator:
-    def __init__(self, engine: SimpleEngine, server: Server):
+    # def __init__(self, engine: SimpleEngine, server: Server):
+    def __init__(self, engine: SimpleEngine):
         self.engine = engine
-        self.server = server
+        # self.server = server
         self.tb     = TbChecker(logger)
 
     def is_valid_mate_in_one(self, pair: NextMovePair) -> bool:
@@ -57,7 +59,7 @@ class Generator:
             pair.second is None or
             (isinstance(pair, TbPair) and pair.only_winning_move) or
             self.is_valid_mate_in_one(pair) or
-            win_chances(pair.best.score) > win_chances(pair.second.score) + 0.7
+            win_chances(pair.best.score) >= win_chances(pair.second.score) + 0.5
         )
 
     def get_next_pair(self, node: ChildNode, winner: Color, looking_for_mate: bool) -> Optional[NextMovePair]:
@@ -157,7 +159,9 @@ class Generator:
             if board.castling_rights != maximum_castling_rights(board):
                 continue
 
+            #print("Analyzing position")
             result = self.analyze_position(node, prev_score, current_eval, tier)
+            # #print(result)
 
             if isinstance(result, Puzzle):
                 return result
@@ -181,36 +185,40 @@ class Generator:
         game_url = node.game().headers.get("Site")
 
         logger.debug("{} {} to {}".format(node.ply(), node.move.uci() if node.move else None, score))
+        prev_cp = prev_score.score(mate_score=10000)
+        curr_cp = score.score(mate_score=10000)
 
         if prev_score > Cp(300) and score < mate_soon:
             logger.debug("{} Too much of a winning position to start with {} -> {}".format(node.ply(), prev_score, score))
+            #print("too much of a winning position")
             return score
         if is_up_in_material(board, winner):
+            #print("already up in material")
             logger.debug("{} already up in material {} {} {}".format(node.ply(), winner, material_count(board, winner), material_count(board, not winner)))
             return score
         elif score >= Mate(1) and tier < 3:
+            #print("mate in one")
             logger.debug("{} mate in one".format(node.ply()))
             return score
         elif score > mate_soon:
+            #print("mate, probing")
             logger.debug("Mate {}#{} Probing...".format(game_url, node.ply()))
-            if self.server.is_seen_pos(node):
-                logger.debug("Skip duplicate position")
-                return score
+            # if self.server.is_seen_pos(node):
+            #     logger.debug("Skip duplicate position")
+            #     return score
             mate_solution = self.cook_mate(copy.deepcopy(node), winner)
             if mate_solution is None or (tier == 1 and len(mate_solution) == 3):
                 return score
             return Puzzle(node, mate_solution, 999999999)
-        elif score >= Cp(200) and win_chances(score) > win_chances(prev_score) + 0.6:
-            if score < Cp(400) and material_diff(board, winner) > -1:
-                logger.debug("Not clearly winning and not from being down in material, aborting")
-                return score
+        elif abs(curr_cp - prev_cp) >= 200 or win_chances(score) >= win_chances(prev_score) + 0.6:
+            # if score < Cp(400) and material_diff(board, winner) > -1:
+            #     #print(material_diff(board, winner))
+            #     logger.debug("Not clearly winning and not from being down in material, aborting")
+            #     #print("not clearly winning and not from being down in material")
+            #     return score
             logger.debug("Advantage {}#{} {} -> {}. Probing...".format(game_url, node.ply(), prev_score, score))
-            if self.server.is_seen_pos(node):
-                logger.debug("Skip duplicate position")
-                return score
             puzzle_node = copy.deepcopy(node)
             solution : Optional[List[NextMovePair]] = self.cook_advantage(puzzle_node, winner)
-            self.server.set_seen(node.game())
             if not solution:
                 return score
             while len(solution) % 2 == 0 or not solution[-1].second:
@@ -246,9 +254,8 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def make_engine(executable: str, threads: int) -> SimpleEngine:
+def make_engine(executable: str, threads=None) -> SimpleEngine:
     engine = SimpleEngine.popen_uci(executable)
-    engine.configure({'Threads': threads})
     return engine
 
 
@@ -257,86 +264,91 @@ def open_file(file: str):
         return zstandard.open(file, "rt")
     return open(file)
 
-def main() -> None:
-    sys.setrecursionlimit(10000) # else node.deepcopy() sometimes fails?
-    args = parse_args()
-    if args.verbose == 2:
-        logger.setLevel(logging.DEBUG)
-    else:
-        logger.setLevel(logging.INFO)
-    engine = make_engine(args.engine, args.threads)
-    server = Server(logger, args.url, args.token, version)
-    generator = Generator(engine, server)
-    games = 0
-    site = "?"
-    has_master = False
-    tier = 0
-    skip = int(args.skip)
-    logger.info("Skipping first {} games".format(skip))
+from io import StringIO
 
-    parts = int(args.parts)
-    part = int(args.part)
-    print(f'v{version} {args.file} {part}/{parts}')
+def process_games(file: str, engine_path: str) -> None:
+    """
+    Reads games from a PGN file, annotates them with engine evals,
+    analyzes them, and generates puzzles.
+    """
+    engine = make_engine(engine_path)
+    generator = Generator(engine)
+
+    game_id = 0
 
     try:
-        with open_file(args.file) as pgn:
-            skip_next = False
-            for line in pgn:
-                if line.startswith("[Site "):
-                    site = line
-                    games = games + 1
-                    has_master = False
-                    tier = 4
-                elif games < skip:
+        with open(file, "r", encoding="latin-1") as pgn_file:
+            while True:
+                pgn = chess.pgn.read_game(pgn_file)
+                if pgn is None:
+                    break
+
+                game_id += 1
+                print(game_id)
+
+                # ----------------------------
+                # Annotate the full game
+                # ----------------------------
+                try:
+                    annotated_pgn_str = annotate_game(pgn, engine)
+                except Exception as e:
+                    logger.error(f"Annotation failed on game {game_id}: {e}")
                     continue
-                elif games % parts != part - 1:
+
+                # ----------------------------
+                # Parse annotated PGN safely
+                # ----------------------------
+                annotated_game = chess.pgn.read_game(
+                    StringIO(annotated_pgn_str)
+                )
+
+                if annotated_game is None:
+                    logger.error(f"Failed to parse annotated game {game_id}")
                     continue
-                if tier == 0:
-                    skip_next = True
-                elif line.startswith("[Variant ") and not line.startswith("[Variant \"Standard\"]"):
-                    skip_next = True
-                elif (
-                        (line.startswith("[WhiteTitle ") or line.startswith("[BlackTitle ")) and
-                        "BOT" not in line
-                    ):
-                    has_master = True
-                else:
+
+                # ----------------------------
+                # Compute tier from headers + comments
+                # ----------------------------
+                tier = 4
+                has_master = False
+
+                for key in ("WhiteTitle", "BlackTitle"):
+                    title = annotated_game.headers.get(key)
+                    if title and "BOT" not in title:
+                        has_master = True
+
+                for line in annotated_pgn_str.splitlines():
                     r_tier = util.rating_tier(line)
                     t_tier = util.time_control_tier(line)
+
                     if r_tier is not None:
                         tier = min(tier, r_tier)
                     elif t_tier is not None:
                         tier = min(tier, t_tier)
-                    elif line.startswith("1. ") and skip_next:
-                        logger.debug("Skip {}".format(site))
-                        skip_next = False
-                    elif "%eval" in line:
-                        tier = tier + 1 if has_master else tier
-                        game = chess.pgn.read_game(StringIO("{}\n{}".format(site, line)))
-                        assert(game)
-                        nb_moves = len(list(game.mainline_moves()))
-                        tier = tier + 1 if nb_moves < 38 else tier
-                        tier = tier + 1 if nb_moves < 21 else tier
-                        game_id = game.headers.get("Site", "?")[20:]
-                        if server.is_seen(game_id):
-                            to_skip = 1000
-                            logger.info(f'Game {game_id} was already seen before, skipping {to_skip} - {games}')
-                            skip = games + to_skip
-                            continue
 
-                        # logger.info(f'https://lichess.org/{game_id} tier {tier}')
-                        try:
-                            puzzle = generator.analyze_game(game, tier)
-                            if puzzle is not None:
-                                logger.info(f'v{version} {args.file} {part}/{parts} {util.avg_knps()} knps, tier {tier}, game {games}')
-                                server.post(game_id, puzzle)
-                        except Exception as e:
-                            logger.error("Exception on {}: {}".format(game_id, e))
+                # Slight bump if engine evals exist
+                if "%eval" in annotated_pgn_str and has_master:
+                    tier += 1
+
+                # ----------------------------
+                # Analyze game for puzzles
+                # ----------------------------
+                try:
+                    puzzle = generator.analyze_game(annotated_game, tier)
+                    if puzzle is not None:
+                        print("White:", annotated_game.headers.get("White"))
+                        print("Black:", annotated_game.headers.get("Black"))
+                        print(f"{game_id}, {puzzle}")
+                        print("---------------")
+                except Exception as e:
+                    logger.error(f"Exception on game {game_id}: {e}")
+
     except KeyboardInterrupt:
-        print(f'v{version} {args.file} Game {games}')
         sys.exit(1)
 
-    engine.close()
+    finally:
+        engine.close()
 
+# Example usage:
 if __name__ == "__main__":
-    main()
+    process_games("1953.pgn", "stockfish-windows-x86-64-avx2.exe")
